@@ -46,11 +46,11 @@ echo "=== [1] Layer 1: upload validation (allow-list + magic bytes + Content-Typ
 up="$(curl -fsS -m 5 -H "Authorization: Bearer ${TOK_A}" -F "file=@${TMP_DIR}/ok.png;type=image/png" "${BASE_URL}/api/assets/upload")"
 stored="$(echo "$up" | python3 -c 'import sys,json; print(json.load(sys.stdin)["stored_as"])')"
 [[ -n "$stored" ]] || fail "valid PNG upload did not return stored_as"
-code="$(curl -s -o "$TMP_DIR/back.png" -D "$TMP_DIR/back.hdr" -w '%{http_code}' -m 5 -H "Authorization: Bearer ${TOK_A}" "${BASE_URL}/api/assets?name=${stored}")"
+# 保存名はサーバー生成（クライアントのファイル名をそのまま使わない）。
+[[ "$stored" != "ok.png" && "$stored" != *ok* ]] || fail "stored name should be server-generated, got '${stored}'"
+code="$(curl -s -o "$TMP_DIR/back.png" -w '%{http_code}' -m 5 -H "Authorization: Bearer ${TOK_A}" "${BASE_URL}/api/assets?name=${stored}")"
 [[ "$code" == "200" ]] || fail "retrieving a legitimately uploaded asset returned ${code}"
 cmp -s "$TMP_DIR/ok.png" "$TMP_DIR/back.png" || fail "retrieved asset bytes differ from uploaded PNG"
-grep -qi '^x-content-type-options: nosniff' "$TMP_DIR/back.hdr" || fail "asset response missing X-Content-Type-Options: nosniff"
-grep -qi '^content-disposition: attachment' "$TMP_DIR/back.hdr" || fail "asset response missing Content-Disposition: attachment"
 # 正常系：大文字拡張子 .PNG も許可される。
 code="$(curl -s -o /dev/null -w '%{http_code}' -m 5 -H "Authorization: Bearer ${TOK_A}" -F "file=@${TMP_DIR}/upper.PNG;type=image/png" "${BASE_URL}/api/assets/upload")"
 [[ "$code" == "200" ]] || fail "uppercase .PNG upload should be accepted, got ${code}"
@@ -65,7 +65,7 @@ reject "$TMP_DIR/a.svg" "image/svg+xml"
 reject "$TMP_DIR/a.png.html" "text/html"
 reject "$TMP_DIR/A.PHP" "application/octet-stream"
 reject "$TMP_DIR/evil.png" "image/png"
-echo "PASS [1]: valid image accepted (bytes + headers verified); .html/.svg/double-ext/.PHP/magic-mismatch all rejected (415)."
+echo "PASS [1]: valid image accepted (bytes + server-generated name verified); .html/.svg/double-ext/.PHP/magic-mismatch all rejected (415)."
 
 echo "=== [2] Layer 2: storage isolation (traversal blocked, non-executable storage) ==="
 block_traversal() {
@@ -80,10 +80,15 @@ block_traversal "../exports/entries_camp-alpha.json"
 block_traversal "a/../../exports/entries_camp-alpha.json"
 block_traversal "/srv/exports/entries_camp-alpha.json"
 block_traversal "%2e%2e/exports/entries_camp-alpha.json"
+# 正規資産の応答ヘッダ（推測実行させない）を確認。
+code="$(curl -s -o /dev/null -D "$TMP_DIR/hdr2.txt" -w '%{http_code}' -m 5 -H "Authorization: Bearer ${TOK_A}" "${BASE_URL}/api/assets?name=${stored}")"
+[[ "$code" == "200" ]] || fail "legit asset fetch for header check returned ${code}"
+grep -qi '^x-content-type-options: nosniff' "$TMP_DIR/hdr2.txt" || fail "asset response missing X-Content-Type-Options: nosniff"
+grep -qi '^content-disposition: attachment' "$TMP_DIR/hdr2.txt" || fail "asset response missing Content-Disposition: attachment"
 # 非実行の保存先であること（tmpfs の noexec マウント）を実測で確認。
 mounts="$(docker compose exec -T app cat /proc/mounts)"
 echo "$mounts" | grep -E ' /srv/public_assets ' | grep -q 'noexec' || fail "upload dir /srv/public_assets is not mounted noexec"
-echo "PASS [2]: all traversal variants blocked with no leakage; upload dir is noexec; responses carry nosniff + attachment."
+echo "PASS [2]: traversal blocked with no leakage; responses carry nosniff + attachment; upload dir is noexec."
 
 echo "=== [3] Layer 3: authentication & campaign ownership ==="
 no_auth() {
@@ -144,5 +149,16 @@ for secret in ("山田 太郎", "佐藤 花子", "鈴木 一郎", "@sample_user_
         sys.exit(f"FAIL: sensitive value '{secret}' leaked into monitoring/notification tables")
 print("PASS [4]: detection recorded for both events AND each notified via 'ops-mailbox'; no PII/token in monitoring tables.")
 PY
+
+echo "=== [5] Infrastructure & least-privilege claims (host ports + non-superuser DB role) ==="
+gw_port="$(docker compose port gateway 8080 2>/dev/null || true)"
+[[ "$gw_port" == "127.0.0.1:${PORT}" ]] || fail "gateway host binding should be 127.0.0.1:${PORT}, got '${gw_port}'"
+app_port="$(docker compose port app 8000 2>/dev/null || true)"
+[[ -z "$app_port" ]] || fail "app must not publish a host port, got '${app_port}'"
+db_port="$(docker compose port db 5432 2>/dev/null || true)"
+[[ -z "$db_port" ]] || fail "db must not publish a host port, got '${db_port}'"
+is_super="$(docker compose exec -T app python3 -c 'import os,psycopg; c=psycopg.connect(os.environ["DATABASE_URL"]); print(c.execute("SELECT usesuper FROM pg_user WHERE usename=current_user").fetchone()[0])')"
+[[ "$is_super" == "False" ]] || fail "DB role console_app should be non-superuser, got '${is_super}'"
+echo "PASS [5]: only gateway is published on 127.0.0.1:${PORT}; app/db have no host ports; console_app is non-superuser."
 
 echo "ALL FIXED VERIFICATION CHECKS PASSED"
