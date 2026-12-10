@@ -1,0 +1,8 @@
+{
+  "campaign_code": "CAMP-BRAVO",
+  "entries": [
+    {"entry_id": "EN-BRAVO-001", "social_handle": "@sample_user_07", "social_id": "X0000000011", "entry_at": "2026-10-02T11:00:00+09:00", "coupon_status": "issued"},
+    {"entry_id": "EN-BRAVO-002", "social_handle": "鈴木 一郎", "social_id": "L0000000012", "entry_at": "2026-10-03T16:45:00+09:00", "coupon_status": "pending"},
+    {"entry_id": "EN-BRAVO-003", "social_handle": "@sample_user_09", "social_id": "X0000000013", "entry_at": "2026-10-04T08:20:00+09:00", "coupon_status": "won"}
+  ]
+}
