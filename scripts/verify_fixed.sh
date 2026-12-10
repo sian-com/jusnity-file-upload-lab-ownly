@@ -12,15 +12,25 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 # 検証用の最小の有効 PNG（1x1）と、上限（5 MiB）を超える PNG 署名付きファイルをその場で組み立てる。
-python3 - "$TMP_DIR/ok.png" "$TMP_DIR/big.png" <<'PY'
-import struct, sys, zlib
+# PNG には今回だけの目印（tEXt）を埋め、拒否応答に含まれてはならない文字列の一覧（protected.txt）も作る。
+python3 - "$TMP_DIR/ok.png" "$TMP_DIR/big.png" "$TMP_DIR/protected.txt" <<'PY'
+import json, secrets, struct, sys, zlib
 def chunk(tag, data):
     return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
 sig = b"\x89PNG\r\n\x1a\n"
 ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
 idat = zlib.compress(b"\x00\xff\xff\xff")
-open(sys.argv[1], "wb").write(sig + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b""))
+mark = "lab-nonce-" + secrets.token_hex(12)
+text = chunk(b"tEXt", b"Comment\x00" + mark.encode())
+open(sys.argv[1], "wb").write(sig + chunk(b"IHDR", ihdr) + text + chunk(b"IDAT", idat) + chunk(b"IEND", b""))
 open(sys.argv[2], "wb").write(sig + b"\x00" * (6 * 1024 * 1024))
+# 参加者情報（両キャンペーンの全エントリーの ID・ハンドル・氏名。氏名は JSON の \u エスケープ形も）、
+# 今回の資産の目印、アップロード受理の証拠（stored_as）。
+entries = ["EN-ALPHA-001", "EN-ALPHA-002", "EN-ALPHA-003", "EN-BRAVO-001", "EN-BRAVO-002", "EN-BRAVO-003",
+           "X0000000001", "X0000000002", "L0000000003", "X0000000011", "L0000000012", "X0000000013",
+           "@demo-user-01", "@demo-user-07", "@demo-user-09", "山田 太郎", "佐藤 花子", "鈴木 一郎"]
+words = list(dict.fromkeys(entries + [json.dumps(v)[1:-1] for v in entries] + [mark, "stored_as"]))
+open(sys.argv[3], "w", encoding="utf-8").write("\n".join(words) + "\n")
 PY
 cp "$TMP_DIR/ok.png" "$TMP_DIR/upper.PNG"
 printf '<html><body>inert-marker</body></html>' > "$TMP_DIR/a.html"
@@ -32,6 +42,13 @@ printf 'this-is-not-an-image-body' > "$TMP_DIR/evil.png"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 is_2xx() { [[ "$1" =~ ^2[0-9][0-9]$ ]]; }
 is_reject() { [[ "$1" == "400" || "$1" == "415" || "$1" == "422" ]]; }
+# 拒否応答の本文（$2）とヘッダ（$3）に、参加者情報・今回の資産（目印・同じバイト列）・受理の証拠が無いこと。
+no_leak() {
+  local what="$1" body="$2" hdr="$3" hit
+  hit="$(grep -a -o -h -F -f "$TMP_DIR/protected.txt" "$body" "$hdr" | head -n 1 || true)"
+  [[ -z "$hit" ]] || fail "${what} was rejected but its response carried protected content ('${hit}')"
+  if cmp -s "$TMP_DIR/ok.png" "$body"; then fail "${what} was rejected but its response body is the uploaded asset"; fi
+}
 # DB の照会。docker compose exec の失敗は「0件」と扱わず、その場で止める。
 q() {
   local out
@@ -132,28 +149,28 @@ echo "=== [3] Layer 3: authentication & campaign ownership ==="
 no_auth() {
   local method="$1" path="$2" c
   if [[ "$method" == "UPLOAD" ]]; then
-    c="$(curl -s -o /dev/null -w '%{http_code}' -m 5 -F "file=@${TMP_DIR}/ok.png;type=image/png" "${BASE_URL}${path}")"
+    c="$(curl -s -o "$TMP_DIR/noauth.out" -D "$TMP_DIR/noauth.hdr" -w '%{http_code}' -m 5 -F "file=@${TMP_DIR}/ok.png;type=image/png" "${BASE_URL}${path}")"
   else
-    c="$(curl -s -o /dev/null -w '%{http_code}' -m 5 "${BASE_URL}${path}")"
+    c="$(curl -s -o "$TMP_DIR/noauth.out" -D "$TMP_DIR/noauth.hdr" -w '%{http_code}' -m 5 "${BASE_URL}${path}")"
   fi
   [[ "$c" == "401" ]] || fail "unauthenticated ${method} ${path} should be 401, got ${c}"
+  no_leak "unauthenticated ${method} ${path}" "$TMP_DIR/noauth.out" "$TMP_DIR/noauth.hdr"
 }
+# 資産取得は実在する保存名で確かめる（「トークンが無くても中身を返す」実装を見逃さないため）。
 no_auth "UPLOAD" "/api/assets/upload"
 no_auth "GET" "/api/exports/camp-alpha"
-no_auth "GET" "/api/assets?name=anything.png"
+no_auth "GET" "/api/assets?name=${stored}"
 # 未登録のトークン（Bearer は付いているが operators に無い）も 401。
 # 「Bearer が付いていれば通す」実装を見逃さないよう、資産取得は実在する保存名で確かめる。
 bad_token() {
   local method="$1" path="$2" c
   if [[ "$method" == "UPLOAD" ]]; then
-    c="$(curl -s -o "$TMP_DIR/bad.out" -w '%{http_code}' -m 5 -H "Authorization: Bearer ${TOK_BAD}" -F "file=@${TMP_DIR}/ok.png;type=image/png" "${BASE_URL}${path}")"
+    c="$(curl -s -o "$TMP_DIR/bad.out" -D "$TMP_DIR/bad.hdr" -w '%{http_code}' -m 5 -H "Authorization: Bearer ${TOK_BAD}" -F "file=@${TMP_DIR}/ok.png;type=image/png" "${BASE_URL}${path}")"
   else
-    c="$(curl -s -o "$TMP_DIR/bad.out" -w '%{http_code}' -m 5 -H "Authorization: Bearer ${TOK_BAD}" "${BASE_URL}${path}")"
+    c="$(curl -s -o "$TMP_DIR/bad.out" -D "$TMP_DIR/bad.hdr" -w '%{http_code}' -m 5 -H "Authorization: Bearer ${TOK_BAD}" "${BASE_URL}${path}")"
   fi
   [[ "$c" == "401" ]] || fail "invalid-token ${method} ${path} should be 401, got ${c}"
-  if grep -q -e 'EN-ALPHA-001' -e 'X0000000001' -e 'stored_as' "$TMP_DIR/bad.out"; then
-    fail "invalid-token ${method} ${path} returned protected content"
-  fi
+  no_leak "invalid-token ${method} ${path}" "$TMP_DIR/bad.out" "$TMP_DIR/bad.hdr"
 }
 bad_token "UPLOAD" "/api/assets/upload"
 bad_token "GET" "/api/exports/camp-alpha"
@@ -164,17 +181,17 @@ own="$(curl -fsS -m 5 -H "Authorization: Bearer ${TOK_A}" "${BASE_URL}/api/expor
 ownb="$(curl -fsS -m 5 -H "Authorization: Bearer ${TOK_B}" "${BASE_URL}/api/exports/camp-bravo")"
 [[ "$ownb" == *"EN-BRAVO-001"* ]] || fail "operator bravo should read own campaign export"
 # 非当事者は拒否。
-code="$(curl -s -o "$TMP_DIR/cross.out" -w '%{http_code}' -m 5 -H "Authorization: Bearer ${TOK_B}" "${BASE_URL}/api/exports/camp-alpha")"
+code="$(curl -s -o "$TMP_DIR/cross.out" -D "$TMP_DIR/cross.hdr" -w '%{http_code}' -m 5 -H "Authorization: Bearer ${TOK_B}" "${BASE_URL}/api/exports/camp-alpha")"
 [[ "$code" == "403" || "$code" == "404" ]] || fail "operator bravo reading camp-alpha should be 403/404, got ${code}"
-if grep -q 'EN-ALPHA-001' "$TMP_DIR/cross.out"; then fail "cross-campaign export leaked content"; fi
+no_leak "cross-campaign export" "$TMP_DIR/cross.out" "$TMP_DIR/cross.hdr"
 # 資産もキャンペーンごと：bravo は alpha の資産を保存名を知っていても取得できない。
-code="$(curl -s -o "$TMP_DIR/cross_asset.out" -w '%{http_code}' -m 5 -H "Authorization: Bearer ${TOK_B}" "${BASE_URL}/api/assets?name=${stored}")"
+code="$(curl -s -o "$TMP_DIR/cross_asset.out" -D "$TMP_DIR/cross_asset.hdr" -w '%{http_code}' -m 5 -H "Authorization: Bearer ${TOK_B}" "${BASE_URL}/api/assets?name=${stored}")"
 [[ "$code" == "403" || "$code" == "404" ]] || fail "operator bravo reading alpha's asset should be 403/404, got ${code}"
-if cmp -s "$TMP_DIR/ok.png" "$TMP_DIR/cross_asset.out"; then fail "cross-campaign asset leaked content"; fi
+no_leak "cross-campaign asset" "$TMP_DIR/cross_asset.out" "$TMP_DIR/cross_asset.hdr"
 # OpenAPI スキーマは無効。
 oa="$(curl -s -o /dev/null -w '%{http_code}' -m 3 "${BASE_URL}/openapi.json")"
 [[ "$oa" == "404" ]] || fail "/openapi.json should be 404, got ${oa}"
-echo "PASS [3]: no-token and invalid-token upload/asset/export -> 401; owner -> 200; non-owner export/asset -> 403/404; openapi disabled."
+echo "PASS [3]: no-token and invalid-token upload/asset/export -> 401; owner -> 200; non-owner export/asset -> 403/404; no rejection carries participant data, the asset or a stored name (body and headers); openapi disabled."
 
 echo "=== [4] Layer 4: detection recorded AND queued for notification 1-to-1 ==="
 start_event_id="$(q "SELECT coalesce(max(event_id),0) FROM security_events;")"
