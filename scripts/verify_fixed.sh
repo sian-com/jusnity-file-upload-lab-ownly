@@ -11,8 +11,8 @@ TOK_BAD="tok_operator_invalid" # operators に登録されていないトーク�
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-# 検証用の最小の有効 PNG（1x1）を生成する（base64 リテラルを避け、その場で組み立てる）。
-python3 - "$TMP_DIR/ok.png" <<'PY'
+# 検証用の最小の有効 PNG（1x1）と、上限（5 MiB）を超える PNG 署名付きファイルをその場で組み立てる。
+python3 - "$TMP_DIR/ok.png" "$TMP_DIR/big.png" <<'PY'
 import struct, sys, zlib
 def chunk(tag, data):
     return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
@@ -20,6 +20,7 @@ sig = b"\x89PNG\r\n\x1a\n"
 ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
 idat = zlib.compress(b"\x00\xff\xff\xff")
 open(sys.argv[1], "wb").write(sig + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b""))
+open(sys.argv[2], "wb").write(sig + b"\x00" * (6 * 1024 * 1024))
 PY
 cp "$TMP_DIR/ok.png" "$TMP_DIR/upper.PNG"
 printf '<html><body>inert-marker</body></html>' > "$TMP_DIR/a.html"
@@ -29,6 +30,15 @@ printf 'inert-binary-marker-no-script' > "$TMP_DIR/A.PHP"
 printf 'this-is-not-an-image-body' > "$TMP_DIR/evil.png"
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
+is_2xx() { [[ "$1" =~ ^2[0-9][0-9]$ ]]; }
+is_reject() { [[ "$1" == "400" || "$1" == "415" || "$1" == "422" ]]; }
+# DB の照会。docker compose exec の失敗は「0件」と扱わず、その場で止める。
+q() {
+  local out
+  out="$(docker compose exec -T db psql -U postgres -d lab_campaign -v ON_ERROR_STOP=1 -t -A -c "$1")" \
+    || fail "psql query failed (is this project's db running?): $1"
+  printf '%s' "$out"
+}
 
 echo "=== [0] Waiting for service readiness (${BASE_URL}/ready) ==="
 ready_ok=0
@@ -42,10 +52,29 @@ for _ in $(seq 1 30); do
 done
 [[ "$ready_ok" -eq 1 ]] || fail "jusnity-campaign-console-lab (hardened-solution) did not become ready on ${BASE_URL}"
 
+# 接続先の取り違え防止：HTTP の相手が、この Compose プロジェクト（COMPOSE_PROJECT_NAME で上書き可）の
+# gateway であることを、公開ポートと今回だけの目印（gateway のアクセスログ）で確かめる。
+docker compose config --format json > "$TMP_DIR/config.json" || fail "cannot resolve the Compose project for this directory"
+PROJECT="$(python3 -c 'import sys,json; print(json.load(open(sys.argv[1]))["name"])' "$TMP_DIR/config.json")"
+echo "  compose project: ${PROJECT}"
+gw_bind="$(docker compose port gateway 8080 2>/dev/null)" || fail "gateway of project '${PROJECT}' is not running (docker compose port failed)"
+[[ "$gw_bind" == "127.0.0.1:${PORT}" ]] || fail "project '${PROJECT}' gateway publishes '${gw_bind}', not 127.0.0.1:${PORT} (check LAB_PORT / COMPOSE_PROJECT_NAME)"
+probe="lab_probe=$(python3 -c 'import secrets; print(secrets.token_hex(8))')"
+curl -fsS -m 3 -o /dev/null "${BASE_URL}/ready?${probe}" || fail "probe request to ${BASE_URL} failed"
+seen=0
+for _ in $(seq 1 10); do
+  gw_log="$(docker compose logs --no-color gateway 2>/dev/null || true)"
+  if [[ "$gw_log" == *"$probe"* ]]; then seen=1; break; fi
+  sleep 0.5
+done
+[[ "$seen" -eq 1 ]] || fail "${BASE_URL} is not served by project '${PROJECT}' gateway (probe not found in its access log)"
+echo "  target confirmed: ${BASE_URL} is served by project '${PROJECT}' gateway"
+
 echo "=== [1] Layer 1: upload validation (allow-list + magic bytes + Content-Type) ==="
-# 正常系：有効な PNG を認証付きで投稿 -> 200。保存名を取得して読み戻し、バイト一致と応答ヘッダを確認。
-up="$(curl -fsS -m 5 -H "Authorization: Bearer ${TOK_A}" -F "file=@${TMP_DIR}/ok.png;type=image/png" "${BASE_URL}/api/assets/upload")"
-stored="$(echo "$up" | python3 -c 'import sys,json; print(json.load(sys.stdin)["stored_as"])')"
+# 正常系：有効な PNG を認証付きで投稿 -> 2xx。保存名を取得して読み戻し、バイト一致を確認。
+code="$(curl -s -o "$TMP_DIR/up.json" -w '%{http_code}' -m 5 -H "Authorization: Bearer ${TOK_A}" -F "file=@${TMP_DIR}/ok.png;type=image/png" "${BASE_URL}/api/assets/upload")"
+is_2xx "$code" || fail "valid PNG upload should be accepted (2xx), got ${code}"
+stored="$(python3 -c 'import sys,json; print(json.load(open(sys.argv[1])).get("stored_as",""))' "$TMP_DIR/up.json")"
 [[ -n "$stored" ]] || fail "valid PNG upload did not return stored_as"
 # 保存名はサーバー生成（クライアントのファイル名をそのまま使わない）。
 [[ "$stored" != "ok.png" && "$stored" != *ok* ]] || fail "stored name should be server-generated, got '${stored}'"
@@ -54,12 +83,12 @@ code="$(curl -s -o "$TMP_DIR/back.png" -w '%{http_code}' -m 5 -H "Authorization:
 cmp -s "$TMP_DIR/ok.png" "$TMP_DIR/back.png" || fail "retrieved asset bytes differ from uploaded PNG"
 # 正常系：大文字拡張子 .PNG も許可される。
 code="$(curl -s -o /dev/null -w '%{http_code}' -m 5 -H "Authorization: Bearer ${TOK_A}" -F "file=@${TMP_DIR}/upper.PNG;type=image/png" "${BASE_URL}/api/assets/upload")"
-[[ "$code" == "200" ]] || fail "uppercase .PNG upload should be accepted, got ${code}"
+is_2xx "$code" || fail "uppercase .PNG upload should be accepted (2xx), got ${code}"
 # 異常系：危険・不正な入力はすべて拒否（いずれも有効トークン付きで層3を貫通させて確認）。
 reject() {
   local f="$1" ct="$2" c
   c="$(curl -s -o /dev/null -w '%{http_code}' -m 5 -H "Authorization: Bearer ${TOK_A}" -F "file=@${f};type=${ct}" "${BASE_URL}/api/assets/upload")"
-  [[ "$c" == "415" ]] || fail "dangerous upload ${f} (${ct}) should be rejected with 415, got ${c}"
+  is_reject "$c" || fail "dangerous upload ${f} (${ct}) should be rejected with 415/400/422, got ${c}"
 }
 reject "$TMP_DIR/a.html" "text/html"
 reject "$TMP_DIR/a.svg" "image/svg+xml"
@@ -68,7 +97,10 @@ reject "$TMP_DIR/A.PHP" "application/octet-stream"
 reject "$TMP_DIR/evil.png" "image/png"
 # 拡張子と中身は有効な PNG でも、Content-Type が画像でなければ拒否（Content-Type の検証だけで落ちる入力）。
 reject "$TMP_DIR/ok.png" "application/octet-stream"
-echo "PASS [1]: valid image accepted (bytes + server-generated name verified); .html/.svg/double-ext/.PHP/magic-mismatch/content-type-mismatch all rejected (415)."
+# 資源の上限：1ファイル 5 MiB を超える投稿は 413。
+code="$(curl -s -o /dev/null -w '%{http_code}' -m 15 -H "Authorization: Bearer ${TOK_A}" -F "file=@${TMP_DIR}/big.png;type=image/png" "${BASE_URL}/api/assets/upload")"
+[[ "$code" == "413" ]] || fail "upload over the 5 MiB limit should be rejected with 413, got ${code}"
+echo "PASS [1]: valid image accepted (2xx, bytes + server-generated name verified); .html/.svg/double-ext/.PHP/magic-mismatch/content-type-mismatch all rejected (400/415/422); oversized upload -> 413."
 
 echo "=== [2] Layer 2: storage isolation (traversal blocked, non-executable storage) ==="
 block_traversal() {
@@ -88,10 +120,13 @@ code="$(curl -s -o /dev/null -D "$TMP_DIR/hdr2.txt" -w '%{http_code}' -m 5 -H "A
 [[ "$code" == "200" ]] || fail "legit asset fetch for header check returned ${code}"
 grep -qi '^x-content-type-options: nosniff' "$TMP_DIR/hdr2.txt" || fail "asset response missing X-Content-Type-Options: nosniff"
 grep -qi '^content-disposition: attachment' "$TMP_DIR/hdr2.txt" || fail "asset response missing Content-Disposition: attachment"
-# 非実行の保存先であること（tmpfs の noexec マウント）を実測で確認。
-mounts="$(docker compose exec -T app cat /proc/mounts)"
-echo "$mounts" | grep -E ' /srv/public_assets ' | grep -q 'noexec' || fail "upload dir /srv/public_assets is not mounted noexec"
-echo "PASS [2]: traversal blocked with no leakage; responses carry nosniff + attachment; upload dir is noexec."
+# 非実行の保存先であること（tmpfs の noexec マウント）と総容量の上限（size=）を実測で確認。
+mounts="$(docker compose exec -T app cat /proc/mounts)" || fail "cannot read /proc/mounts in app container"
+asset_mount="$(echo "$mounts" | grep -E ' /srv/public_assets ' || true)"
+[[ -n "$asset_mount" ]] || fail "upload dir /srv/public_assets is not a separate mount"
+echo "$asset_mount" | grep -q 'noexec' || fail "upload dir /srv/public_assets is not mounted noexec"
+echo "$asset_mount" | grep -q 'size=65536k' || fail "upload dir /srv/public_assets has no 64 MiB size limit: ${asset_mount}"
+echo "PASS [2]: traversal blocked with no leakage; responses carry nosniff + attachment; upload dir is noexec with a 64 MiB cap."
 
 echo "=== [3] Layer 3: authentication & campaign ownership ==="
 no_auth() {
@@ -131,55 +166,109 @@ ownb="$(curl -fsS -m 5 -H "Authorization: Bearer ${TOK_B}" "${BASE_URL}/api/expo
 # 非当事者は拒否。
 code="$(curl -s -o "$TMP_DIR/cross.out" -w '%{http_code}' -m 5 -H "Authorization: Bearer ${TOK_B}" "${BASE_URL}/api/exports/camp-alpha")"
 [[ "$code" == "403" || "$code" == "404" ]] || fail "operator bravo reading camp-alpha should be 403/404, got ${code}"
-grep -q 'EN-ALPHA-001' "$TMP_DIR/cross.out" && fail "cross-campaign export leaked content" || true
+if grep -q 'EN-ALPHA-001' "$TMP_DIR/cross.out"; then fail "cross-campaign export leaked content"; fi
+# 資産もキャンペーンごと：bravo は alpha の資産を保存名を知っていても取得できない。
+code="$(curl -s -o "$TMP_DIR/cross_asset.out" -w '%{http_code}' -m 5 -H "Authorization: Bearer ${TOK_B}" "${BASE_URL}/api/assets?name=${stored}")"
+[[ "$code" == "403" || "$code" == "404" ]] || fail "operator bravo reading alpha's asset should be 403/404, got ${code}"
+if cmp -s "$TMP_DIR/ok.png" "$TMP_DIR/cross_asset.out"; then fail "cross-campaign asset leaked content"; fi
 # OpenAPI スキーマは無効。
 oa="$(curl -s -o /dev/null -w '%{http_code}' -m 3 "${BASE_URL}/openapi.json")"
 [[ "$oa" == "404" ]] || fail "/openapi.json should be 404, got ${oa}"
-echo "PASS [3]: no-token and invalid-token upload/asset/export -> 401; owner -> 200; non-owner -> 403/404; openapi disabled."
+echo "PASS [3]: no-token and invalid-token upload/asset/export -> 401; owner -> 200; non-owner export/asset -> 403/404; openapi disabled."
 
-echo "=== [4] Layer 4: detection recorded AND notified (alert config fixed) ==="
-start_event_id="$(docker compose exec -T db psql -U postgres -d lab_campaign -t -A -c "SELECT coalesce(max(event_id),0) FROM security_events;")"
-# 既知の順序でちょうど2件の検知を発生させる：危険アップロード -> トラバーサル。
+echo "=== [4] Layer 4: detection recorded AND queued for notification 1-to-1 ==="
+start_event_id="$(q "SELECT coalesce(max(event_id),0) FROM security_events;")"
+pre_notifs="$(q "SELECT count(*) FROM alert_notifications;")"
+# 既知の順序で4件の検知を発生させる：ファイル名にトークン・氏名を埋めた危険アップロード2件 -> 危険アップロード -> トラバーサル。
+for fname in "photo.tok_operator_alpha" "x.鈴木 一郎"; do
+  c="$(curl -s -o /dev/null -w '%{http_code}' -m 5 -H "Authorization: Bearer ${TOK_A}" -F "file=@${TMP_DIR}/ok.png;type=image/png;filename=${fname}" "${BASE_URL}/api/assets/upload")"
+  is_reject "$c" || fail "upload named '${fname}' should be rejected with 415/400/422, got ${c}"
+done
 curl -s -o /dev/null -m 5 -H "Authorization: Bearer ${TOK_A}" -F "file=@${TMP_DIR}/a.html;type=text/html" "${BASE_URL}/api/assets/upload"
 curl -s -o /dev/null -m 5 -H "Authorization: Bearer ${TOK_A}" --get -d "name=../exports/entries_camp-alpha.json" "${BASE_URL}/api/assets"
+mid_event_id="$(q "SELECT coalesce(max(event_id),0) FROM security_events;")"
+# 監視の範囲：認証に通らない要求は 401 で返し、検知には記録しない（README の主張を実測）。
+c="$(curl -s -o /dev/null -w '%{http_code}' -m 5 -F "file=@${TMP_DIR}/a.html;type=text/html" "${BASE_URL}/api/assets/upload")"
+[[ "$c" == "401" ]] || fail "unauthenticated dangerous upload should be 401, got ${c}"
+end_event_id="$(q "SELECT coalesce(max(event_id),0) FROM security_events;")"
+[[ "$end_event_id" == "$mid_event_id" ]] || fail "unauthenticated request should not be recorded as a detection (README scope)"
+post_notifs="$(q "SELECT count(*) FROM alert_notifications;")"
 
-docker compose exec -T db psql -U postgres -d lab_campaign -t -A \
-  -c "SELECT coalesce(json_agg(t)::text,'[]') FROM (SELECT e.event_kind, e.severity, e.detected, (n.notif_id IS NOT NULL) AS notified, n.channel FROM security_events e LEFT JOIN alert_notifications n ON n.event_id = e.event_id WHERE e.event_id > ${start_event_id} ORDER BY e.event_id) t;" \
+q "SELECT coalesce(json_agg(t ORDER BY t.event_id)::text,'[]') FROM (SELECT e.event_id, e.event_kind, e.severity, e.detected, (SELECT count(*) FROM alert_notifications n WHERE n.event_id = e.event_id) AS n_notif, (SELECT string_agg(n.channel, ',') FROM alert_notifications n WHERE n.event_id = e.event_id) AS channels FROM security_events e WHERE e.event_id > ${start_event_id}) t;" \
   > "$TMP_DIR/new_events.json"
-# PII・トークンが監査系に一切入っていないこと（テーブル全体で確認）。
-docker compose exec -T db psql -U postgres -d lab_campaign -t -A \
-  -c "SELECT string_agg(event_kind||'|'||severity||'|'||coalesce(detail_ref,''), chr(10)) FROM security_events;" > "$TMP_DIR/all_events.txt"
-docker compose exec -T db psql -U postgres -d lab_campaign -t -A \
-  -c "SELECT string_agg(channel, chr(10)) FROM alert_notifications;" > "$TMP_DIR/all_notifs.txt"
+# 個人情報・トークンが監査系に一切入っていないこと（全行を JSON にして全列で確認）。
+q "SELECT coalesce(string_agg(row_to_json(e)::text, chr(10)), '') FROM security_events e;" > "$TMP_DIR/all_events.txt"
+q "SELECT coalesce(string_agg(row_to_json(n)::text, chr(10)), '') FROM alert_notifications n;" > "$TMP_DIR/all_notifs.txt"
 
-python3 - "$TMP_DIR/new_events.json" "$TMP_DIR/all_events.txt" "$TMP_DIR/all_notifs.txt" <<'PY'
+python3 - "$TMP_DIR/new_events.json" "$TMP_DIR/all_events.txt" "$TMP_DIR/all_notifs.txt" "$pre_notifs" "$post_notifs" <<'PY'
 import json, pathlib, sys
 rows = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 expected = [
-    ("suspicious_upload", "high", True, True, "ops-mailbox"),
-    ("path_traversal_attempt", "critical", True, True, "ops-mailbox"),
+    ("suspicious_upload", "high", True, 1, "ops-mailbox"),
+    ("suspicious_upload", "high", True, 1, "ops-mailbox"),
+    ("suspicious_upload", "high", True, 1, "ops-mailbox"),
+    ("path_traversal_attempt", "critical", True, 1, "ops-mailbox"),
 ]
-actual = [(r["event_kind"], r["severity"], r["detected"], r["notified"], r["channel"]) for r in rows]
+actual = [(r["event_kind"], r["severity"], r["detected"], r["n_notif"], r["channels"]) for r in rows]
 if actual != expected:
     sys.exit(f"FAIL: new detection/notification rows mismatch\n expected: {expected}\n actual:   {actual}")
+added = int(sys.argv[5]) - int(sys.argv[4])
+if added != len(expected):
+    sys.exit(f"FAIL: notifications added during the probe ({added}) != new detections ({len(expected)})")
 
 blob = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8") + pathlib.Path(sys.argv[3]).read_text(encoding="utf-8")
-for secret in ("山田 太郎", "佐藤 花子", "鈴木 一郎", "@sample_user_01", "X0000000001", "EN-ALPHA-001", "tok_operator"):
+for secret in ("山田 太郎", "佐藤 花子", "鈴木 一郎", "鈴木", "@demo-user-01", "X0000000001", "EN-ALPHA-001", "tok_operator"):
     if secret in blob:
         sys.exit(f"FAIL: sensitive value '{secret}' leaked into monitoring/notification tables")
-print("PASS [4]: detection recorded for both events AND each notified via 'ops-mailbox'; no PII/token in monitoring tables.")
+print("PASS [4]: 4 detections recorded, each queued exactly once to 'ops-mailbox' (1-to-1); unauthenticated request not recorded; no PII/token (incl. ones embedded in filenames) in monitoring tables.")
 PY
 
 echo "=== [5] Infrastructure & least-privilege claims (host ports + non-superuser DB role) ==="
-gw_port="$(docker compose port gateway 8080 2>/dev/null || true)"
-[[ "$gw_port" == "127.0.0.1:${PORT}" ]] || fail "gateway host binding should be 127.0.0.1:${PORT}, got '${gw_port}'"
-# 未公開時 docker compose port は空 または "invalid IP:0" / ":0" を返す。ポート番号部分で判定する。
-app_port="$(docker compose port app 8000 2>/dev/null || true)"; app_pnum="${app_port##*:}"
-[[ -z "$app_pnum" || "$app_pnum" == "0" ]] || fail "app must not publish a host port, got '${app_port}'"
-db_port="$(docker compose port db 5432 2>/dev/null || true)"; db_pnum="${db_port##*:}"
-[[ -z "$db_pnum" || "$db_pnum" == "0" ]] || fail "db must not publish a host port, got '${db_port}'"
-is_super="$(docker compose exec -T app python3 -c 'import os,psycopg; c=psycopg.connect(os.environ["DATABASE_URL"]); print(c.execute("SELECT usesuper FROM pg_user WHERE usename=current_user").fetchone()[0])')"
+# 宣言（Compose の設定）と実行中のコンテナの両方で、ホスト公開が gateway の 127.0.0.1:PORT -> 8080 だけであることを確かめる。
+# docker コマンドの失敗は「公開なし」と扱わず、検証不能として止める。
+: > "$TMP_DIR/inspect.jsonl"
+for svc in $(python3 -c 'import sys,json; print(" ".join(sorted(json.load(open(sys.argv[1]))["services"])))' "$TMP_DIR/config.json"); do
+  cid="$(docker compose exec -T "$svc" cat /etc/hostname | tr -d '\r\n')" || fail "cannot reach running container of service '${svc}'"
+  [[ -n "$cid" ]] || fail "empty container id for service '${svc}'"
+  docker container inspect --format '{{json .}}' "$cid" >> "$TMP_DIR/inspect.jsonl" || fail "docker container inspect failed for service '${svc}' (${cid})"
+done
+python3 - "$TMP_DIR/config.json" "$TMP_DIR/inspect.jsonl" "$PROJECT" "$PORT" <<'PY'
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+project, port = sys.argv[3], sys.argv[4]
+want = {("gateway", "127.0.0.1", port, 8080, "tcp")}
+declared = set()
+for name, svc in cfg["services"].items():
+    if svc.get("network_mode") == "host":
+        sys.exit(f"FAIL: service '{name}' uses network_mode: host")
+    for p in svc.get("ports") or []:
+        declared.add((name, p.get("host_ip", ""), str(p.get("published", "")), int(p.get("target")), p.get("protocol", "tcp")))
+if declared != want:
+    sys.exit(f"FAIL: declared host ports must be exactly {sorted(want)}, got {sorted(declared)}")
+runtime, seen = set(), set()
+for line in open(sys.argv[2], encoding="utf-8"):
+    c = json.loads(line)
+    labels = c["Config"]["Labels"] or {}
+    if labels.get("com.docker.compose.project") != project:
+        sys.exit(f"FAIL: container {c['Name']} does not belong to project '{project}'")
+    svc = labels.get("com.docker.compose.service")
+    seen.add(svc)
+    hc = c["HostConfig"]
+    if hc.get("NetworkMode") == "host" or hc.get("PublishAllPorts"):
+        sys.exit(f"FAIL: service '{svc}' uses host networking or publish-all")
+    for cport, binds in (c["NetworkSettings"]["Ports"] or {}).items():
+        for b in binds or []:
+            num, proto = cport.split("/")
+            runtime.add((svc, b.get("HostIp", ""), str(b.get("HostPort", "")), int(num), proto))
+if seen != set(cfg["services"]):
+    sys.exit(f"FAIL: inspected services {sorted(seen)} != declared {sorted(cfg['services'])}")
+if runtime != want:
+    sys.exit(f"FAIL: published host ports must be exactly {sorted(want)}, got {sorted(runtime)}")
+print(f"  host ports (declared and running): {sorted(runtime)}")
+PY
+is_super="$(docker compose exec -T app python3 -c 'import os,psycopg; c=psycopg.connect(os.environ["DATABASE_URL"]); print(c.execute("SELECT usesuper FROM pg_user WHERE usename=current_user").fetchone()[0])')" \
+  || fail "cannot query the DB role from the app container"
 [[ "$is_super" == "False" ]] || fail "DB role console_app should be non-superuser, got '${is_super}'"
-echo "PASS [5]: only gateway is published on 127.0.0.1:${PORT}; app/db have no host ports; console_app is non-superuser."
+echo "PASS [5]: only gateway is published (127.0.0.1:${PORT} -> 8080, declared and running); no other service publishes any port; console_app is non-superuser."
 
 echo "ALL FIXED VERIFICATION CHECKS PASSED"

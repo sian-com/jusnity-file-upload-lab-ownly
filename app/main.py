@@ -2,10 +2,12 @@
 Campaign operations console (teaching lab) — HARDENED (solution) variant.
 
 main（脆弱構成）に対する多層修正の解答。4層を独立に修正する:
-  層1 受け付け検証 : 拡張子の許可リスト＋マジックバイト＋Content-Type を検証し危険な種類を拒否
-  層2 保存先の分離 : 保存先外への指定を遮断し、応答は nosniff + attachment、保存先は noexec
-  層3 認可         : 運用担当トークンの認証と担当キャンペーンの当事者確認
-  層4 検知・通知    : 検知を運用担当へ通知（ALERT_CHANNEL）し alert_notifications へ記録
+  層1 受け付け検証 : 拡張子の許可リスト＋先頭の署名（マジックバイト）＋申告 Content-Type の簡易検査。
+                     画像としての完全性や無害性までは保証しない（署名の後ろに任意のデータが続いても受理する）
+  層2 保存先の分離 : 保存先外への指定を遮断し、応答は nosniff + attachment、保存先は noexec の tmpfs
+  層3 認可         : 運用担当トークンの認証と担当キャンペーンの当事者確認（資産もキャンペーンごとに分ける）
+  層4 検知・通知    : 検知1件ごとに通知キュー alert_notifications へ1件記録（ALERT_CHANNEL 宛）。
+                     人への配送（メール送信など）は扱わない
 
 実装の詳細は公式発表の推定・特定ではなく、教材用に創作したもの。
 """
@@ -30,6 +32,8 @@ EXPORT_DIR = DATA_DIR / "exports"
 ALERT_CHANNEL = os.environ.get("ALERT_CHANNEL", "").strip()
 
 SAFE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+# 資源の上限：1ファイルの大きさ（保存先 tmpfs の総容量は docker-compose.yml の size= で別に制限する）。
+MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 
 app = FastAPI(title="campaign-console-lab", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -53,6 +57,14 @@ def magic_ok(ext: str, data: bytes) -> bool:
     return False
 
 
+def ext_label(filename: str) -> str:
+    """監査ログ用の拡張子ラベル。入力由来の文字列をそのまま残さず、既知の値だけに正規化する。"""
+    ext = os.path.splitext(filename or "")[1].lower()
+    if not ext:
+        return "none"
+    return ext if ext in SAFE_EXT else "other"
+
+
 def is_dangerous(filename: str, content_type: str, data: bytes) -> bool:
     ext = os.path.splitext(filename or "")[1].lower()
     if ext not in SAFE_EXT:
@@ -64,13 +76,18 @@ def is_dangerous(filename: str, content_type: str, data: bytes) -> bool:
     return False
 
 
-def confined_asset_path(name: str):
+def campaign_asset_dir(campaign_code: str) -> pathlib.Path:
+    """資産はキャンペーンごとの保存先に置く（担当外のキャンペーンの資産は取得できない）。"""
+    return ASSET_DIR / campaign_code.lower()
+
+
+def confined_asset_path(base_dir: pathlib.Path, name: str):
     """保存先の中に収まる実パスを返す。外へ出る指定や不正な名前は None。"""
     if not name or name.startswith("/") or ".." in name:
         return None
-    base = ASSET_DIR.resolve()
+    base = base_dir.resolve()
     try:
-        target = (ASSET_DIR / name).resolve()
+        target = (base_dir / name).resolve()
     except Exception:
         return None
     if target != base and base not in target.parents:
@@ -95,7 +112,7 @@ def operator_for_token(conn, token: str):
 
 
 def record_detection(conn, kind: str, severity: str, detail_ref: str) -> int:
-    """検知は常に記録し、通知設定が有効なら運用担当へ通知する（個人情報・トークンは入れない）。"""
+    """検知を記録し、通知設定が有効なら通知キューへ1件記録する（個人情報・トークンは入れない）。"""
     event_id = conn.execute(
         "INSERT INTO security_events(event_kind, severity, detected, detail_ref) "
         "VALUES (%s, %s, TRUE, %s) RETURNING event_id",
@@ -155,19 +172,27 @@ async def upload_asset(request: Request, file: UploadFile = File(...)):
         if op is None:
             return UNAUTH
 
-        data = await file.read()
+        # 上限より1バイト多く読み、超えたら拒否する（全体をメモリへ読み込まない）。
+        data = await file.read(MAX_UPLOAD_BYTES + 1)
         name = file.filename or ""
-        ext = os.path.splitext(name)[1].lower()
-        # 層1：受け付け検証（検知は検証と独立に動く）。
+        # 層1：受け付け検証（検知は検証と独立に動く。監査ログには正規化した拡張子だけを残す）。
         if is_dangerous(name, file.content_type or "", data):
-            record_detection(conn, "suspicious_upload", "high", f"ext={ext or 'none'}")
+            record_detection(conn, "suspicious_upload", "high", f"ext={ext_label(name)}")
             return JSONResponse({"detail": "unsupported_file_type"}, status_code=415)
+        if len(data) > MAX_UPLOAD_BYTES:
+            return JSONResponse({"detail": "file_too_large"}, status_code=413)
 
         # 層2：保存名はサーバーが生成（クライアントの名前・パスは使わない）。
-        stored = secrets.token_hex(8) + ext
-        ASSET_DIR.mkdir(parents=True, exist_ok=True)
-        with open(ASSET_DIR / stored, "wb") as fh:
-            fh.write(data)
+        stored = secrets.token_hex(8) + ext_label(name)
+        dest_dir = campaign_asset_dir(op[1])
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            with open(dest_dir / stored, "wb") as fh:
+                fh.write(data)
+        except OSError:
+            # 保存先の総容量（tmpfs の size=）を超えたときは、書きかけを消して拒否する。
+            (dest_dir / stored).unlink(missing_ok=True)
+            return JSONResponse({"detail": "storage_full"}, status_code=507)
     return JSONResponse(
         {"stored_as": stored, "url": f"/api/assets?name={stored}", "bytes": len(data)}
     )
@@ -181,8 +206,8 @@ def get_asset(request: Request, name: str):
         if op is None:
             return UNAUTH
 
-        # 層2：保存先の外を指す指定は検知して拒否する。
-        target = confined_asset_path(name)
+        # 層2：保存先（担当キャンペーンの資産）の外を指す指定は検知して拒否する。
+        target = confined_asset_path(campaign_asset_dir(op[1]), name)
         if target is None:
             record_detection(conn, "path_traversal_attempt", "critical", f"name_len={len(name)}")
             return FORBIDDEN

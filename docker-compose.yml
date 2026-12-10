@@ -22,9 +22,9 @@ services:
       LAB_DATA_DIR: /srv
       # 層4：通知設定の見直し（検知を運用担当へ知らせる宛先を設定）。
       ALERT_CHANNEL: "ops-mailbox"
-    # 層2：アップロード保存先は実行・特権不可の tmpfs に分離する。
+    # 層2：アップロード保存先は実行・特権不可の tmpfs に分離する（総容量は 64 MiB まで）。
     tmpfs:
-      - /srv/public_assets:mode=0770,noexec,nosuid,nodev
+      - /srv/public_assets:mode=0770,size=64m,noexec,nosuid,nodev
     depends_on:
       db:
         condition: service_healthy
