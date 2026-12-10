@@ -1,35 +1,40 @@
 """
-Campaign operations console (teaching lab) — VULNERABLE variant.
+Campaign operations console (teaching lab) — HARDENED (solution) variant.
 
-教材用の軽量キャンペーン運用コンソール。公式発表の構造（ファイルアップロード機能の
-不備を侵入経路に、サーバー上の参加者情報が閲覧・ダウンロードされた形跡／監視システムは
-検知したが通知設定の不備で把握が遅れた）を、架空データだけで再現するための最小実装。
+main（脆弱構成）に対する多層修正の解答。4層を独立に修正する:
+  層1 受け付け検証 : 拡張子の許可リスト＋マジックバイト＋Content-Type を検証し危険な種類を拒否
+  層2 保存先の分離 : 保存先外への指定を遮断し、応答は nosniff + attachment、保存先は noexec
+  層3 認可         : 運用担当トークンの認証と担当キャンペーンの当事者確認
+  層4 検知・通知    : 検知を運用担当へ通知（ALERT_CHANNEL）し alert_notifications へ記録
 
-この main ブランチは脆弱構成のみを含む（解答なし）。実装の詳細は公式発表の推定・特定では
-なく、教材用に創作したもの。
+実装の詳細は公式発表の推定・特定ではなく、教材用に創作したもの。
 """
 import hashlib
 import json
 import os
 import pathlib
+import secrets
 
 import psycopg
 from fastapi import FastAPI, File, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
 
 SERVICE = "jusnity-campaign-console-lab"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 
 DB_URL = os.environ.get("DATABASE_URL", "")
 DATA_DIR = pathlib.Path(os.environ.get("LAB_DATA_DIR", "/srv"))
 ASSET_DIR = DATA_DIR / "public_assets"
 EXPORT_DIR = DATA_DIR / "exports"
-# 通知設定（監視の検知を運用担当へ知らせる宛先）。空のときは通知を送らない。
+# 通知設定の見直し：検知を運用担当へ知らせる宛先。
 ALERT_CHANNEL = os.environ.get("ALERT_CHANNEL", "").strip()
 
 SAFE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 
-app = FastAPI(title="campaign-console-lab", docs_url=None, redoc_url=None)
+app = FastAPI(title="campaign-console-lab", docs_url=None, redoc_url=None, openapi_url=None)
+
+UNAUTH = JSONResponse({"detail": "authentication_required"}, status_code=401)
+FORBIDDEN = JSONResponse({"detail": "forbidden_or_not_participant"}, status_code=403)
 
 
 def db():
@@ -59,17 +64,18 @@ def is_dangerous(filename: str, content_type: str, data: bytes) -> bool:
     return False
 
 
-def looks_like_traversal(name: str) -> bool:
-    if not name:
-        return False
-    if name.startswith("/") or ".." in name:
-        return True
+def confined_asset_path(name: str):
+    """保存先の中に収まる実パスを返す。外へ出る指定や不正な名前は None。"""
+    if not name or name.startswith("/") or ".." in name:
+        return None
     base = ASSET_DIR.resolve()
     try:
         target = (ASSET_DIR / name).resolve()
     except Exception:
-        return True
-    return target != base and base not in target.parents
+        return None
+    if target != base and base not in target.parents:
+        return None
+    return target
 
 
 def token_from(request: Request) -> str:
@@ -83,21 +89,18 @@ def operator_for_token(conn, token: str):
     if not token:
         return None
     th = hashlib.sha256(token.encode()).hexdigest()
-    row = conn.execute(
+    return conn.execute(
         "SELECT operator_code, campaign_code FROM operators WHERE token_sha256 = %s", (th,)
     ).fetchone()
-    return row  # (operator_code, campaign_code) or None
 
 
 def record_detection(conn, kind: str, severity: str, detail_ref: str) -> int:
-    """監視システム相当の検知。検知自体は常に記録する（個人情報・トークンは入れない）。"""
-    row = conn.execute(
+    """検知は常に記録し、通知設定が有効なら運用担当へ通知する（個人情報・トークンは入れない）。"""
+    event_id = conn.execute(
         "INSERT INTO security_events(event_kind, severity, detected, detail_ref) "
         "VALUES (%s, %s, TRUE, %s) RETURNING event_id",
         (kind, severity, detail_ref),
-    ).fetchone()
-    event_id = row[0]
-    # 通知設定の不備：ALERT_CHANNEL が空だと、検知しても運用担当へ通知されない。
+    ).fetchone()[0]
     if ALERT_CHANNEL:
         conn.execute(
             "INSERT INTO alert_notifications(event_id, channel) VALUES (%s, %s)",
@@ -146,22 +149,25 @@ def index():
 
 @app.post("/api/assets/upload")
 async def upload_asset(request: Request, file: UploadFile = File(...)):
-    data = await file.read()
-    name = file.filename or "upload.bin"
-    content_type = file.content_type or ""
-    dangerous = is_dangerous(name, content_type, data)
-
     with db() as conn:
-        if dangerous:
-            # 監視は不審なアップロードを検知する（通知は ALERT_CHANNEL 次第）。
-            record_detection(conn, "suspicious_upload", "high", f"ext={os.path.splitext(name)[1].lower()}")
+        # 層3：認証（運用担当トークン）。
+        op = operator_for_token(conn, token_from(request))
+        if op is None:
+            return UNAUTH
 
-    # 脆弱点（層1）：受け付けるファイル形式・内容・Content-Type を検証せず、
-    # 認証も確かめずにそのまま保存する。
-    stored = os.path.basename(name)
-    ASSET_DIR.mkdir(parents=True, exist_ok=True)
-    with open(ASSET_DIR / stored, "wb") as fh:
-        fh.write(data)
+        data = await file.read()
+        name = file.filename or ""
+        ext = os.path.splitext(name)[1].lower()
+        # 層1：受け付け検証（検知は検証と独立に動く）。
+        if is_dangerous(name, file.content_type or "", data):
+            record_detection(conn, "suspicious_upload", "high", f"ext={ext or 'none'}")
+            return JSONResponse({"detail": "unsupported_file_type"}, status_code=415)
+
+        # 層2：保存名はサーバーが生成（クライアントの名前・パスは使わない）。
+        stored = secrets.token_hex(8) + ext
+        ASSET_DIR.mkdir(parents=True, exist_ok=True)
+        with open(ASSET_DIR / stored, "wb") as fh:
+            fh.write(data)
     return JSONResponse(
         {"stored_as": stored, "url": f"/api/assets?name={stored}", "bytes": len(data)}
     )
@@ -170,23 +176,45 @@ async def upload_asset(request: Request, file: UploadFile = File(...)):
 @app.get("/api/assets")
 def get_asset(request: Request, name: str):
     with db() as conn:
-        if looks_like_traversal(name):
-            # 監視は経路外アクセスの試みを検知する。
-            record_detection(conn, "path_traversal_attempt", "critical", f"name_len={len(name)}")
+        # 層3：認証。
+        op = operator_for_token(conn, token_from(request))
+        if op is None:
+            return UNAUTH
 
-    # 脆弱点（層2）：保存先の外へ出る指定を遮断せず、認証も確かめずにそのまま読み出す。
-    path = os.path.join(str(ASSET_DIR), name)
-    if not os.path.isfile(path):
-        return JSONResponse({"detail": "not_found"}, status_code=404)
-    with open(path, "rb") as fh:
-        body = fh.read()
-    return Response(body, media_type="application/octet-stream")
+        # 層2：保存先の外を指す指定は検知して拒否する。
+        target = confined_asset_path(name)
+        if target is None:
+            record_detection(conn, "path_traversal_attempt", "critical", f"name_len={len(name)}")
+            return FORBIDDEN
+        if not target.is_file():
+            return JSONResponse({"detail": "not_found"}, status_code=404)
+        body = target.read_bytes()
+
+    # 層2：中身を推測実行させない応答ヘッダ。
+    headers = {
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": f'attachment; filename="{target.name}"',
+        "Cache-Control": "no-store",
+    }
+    return Response(body, media_type="application/octet-stream", headers=headers)
 
 
 @app.get("/api/exports/{campaign}")
 def get_export(request: Request, campaign: str):
-    # 脆弱点（層3）：参加者情報の書き出しを、認証も当事者確認もなしに返す。
+    with db() as conn:
+        # 層3：認証と当事者（担当キャンペーン）確認。
+        op = operator_for_token(conn, token_from(request))
+        if op is None:
+            return UNAUTH
+        _, op_campaign = op
+        if op_campaign.lower() != campaign.lower():
+            return FORBIDDEN
+
     f = EXPORT_DIR / f"entries_{campaign.lower()}.json"
     if not f.is_file():
         return JSONResponse({"detail": "not_found"}, status_code=404)
-    return Response(f.read_bytes(), media_type="application/json")
+    return Response(
+        f.read_bytes(),
+        media_type="application/json",
+        headers={"Cache-Control": "no-store"},
+    )
