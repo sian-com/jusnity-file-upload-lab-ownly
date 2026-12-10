@@ -5,10 +5,10 @@ Campaign operations console (teaching lab) — VULNERABLE variant.
 不備を侵入経路に、サーバー上の参加者情報が閲覧・ダウンロードされた形跡／監視システムは
 検知したが通知設定の不備で把握が遅れた）を、架空データだけで再現するための最小実装。
 
-この main ブランチは脆弱構成のみを含む（解答なし）。実装の詳細は公式発表の推定・特定では
-なく、教材用に創作したもの。
+この main ブランチは脆弱構成のみを含む（解答なし。認証の実装も含まない）。4つの弱点は
+独立に演習するためのもので、アップロードから参加者情報の取得に至る一連の経路は再現しない。
+実装の詳細は公式発表の推定・特定ではなく、教材用に創作したもの。
 """
-import hashlib
 import json
 import os
 import pathlib
@@ -24,7 +24,7 @@ DB_URL = os.environ.get("DATABASE_URL", "")
 DATA_DIR = pathlib.Path(os.environ.get("LAB_DATA_DIR", "/srv"))
 ASSET_DIR = DATA_DIR / "public_assets"
 EXPORT_DIR = DATA_DIR / "exports"
-# 通知設定（監視の検知を運用担当へ知らせる宛先）。空のときは通知を送らない。
+# 通知設定（監視の検知を運用担当へ知らせる宛先）。空のときは通知キューへ記録しない。
 ALERT_CHANNEL = os.environ.get("ALERT_CHANNEL", "").strip()
 
 SAFE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
@@ -46,6 +46,14 @@ def magic_ok(ext: str, data: bytes) -> bool:
     if ext == ".webp":
         return data[:4] == b"RIFF" and data[8:12] == b"WEBP"
     return False
+
+
+def ext_label(filename: str) -> str:
+    """監査ログ用の拡張子ラベル。入力由来の文字列をそのまま残さず、既知の値だけに正規化する。"""
+    ext = os.path.splitext(filename or "")[1].lower()
+    if not ext:
+        return "none"
+    return ext if ext in SAFE_EXT else "other"
 
 
 def is_dangerous(filename: str, content_type: str, data: bytes) -> bool:
@@ -72,23 +80,6 @@ def looks_like_traversal(name: str) -> bool:
     return target != base and base not in target.parents
 
 
-def token_from(request: Request) -> str:
-    h = request.headers.get("authorization", "")
-    if h.lower().startswith("bearer "):
-        return h[7:].strip()
-    return ""
-
-
-def operator_for_token(conn, token: str):
-    if not token:
-        return None
-    th = hashlib.sha256(token.encode()).hexdigest()
-    row = conn.execute(
-        "SELECT operator_code, campaign_code FROM operators WHERE token_sha256 = %s", (th,)
-    ).fetchone()
-    return row  # (operator_code, campaign_code) or None
-
-
 def record_detection(conn, kind: str, severity: str, detail_ref: str) -> int:
     """監視システム相当の検知。検知自体は常に記録する（個人情報・トークンは入れない）。"""
     row = conn.execute(
@@ -97,7 +88,7 @@ def record_detection(conn, kind: str, severity: str, detail_ref: str) -> int:
         (kind, severity, detail_ref),
     ).fetchone()
     event_id = row[0]
-    # 通知設定の不備：ALERT_CHANNEL が空だと、検知しても運用担当へ通知されない。
+    # 通知設定の不備：ALERT_CHANNEL が空だと、検知しても通知キューへ記録されない（運用担当は気付けない）。
     if ALERT_CHANNEL:
         conn.execute(
             "INSERT INTO alert_notifications(event_id, channel) VALUES (%s, %s)",
@@ -154,7 +145,7 @@ async def upload_asset(request: Request, file: UploadFile = File(...)):
     with db() as conn:
         if dangerous:
             # 監視は不審なアップロードを検知する（通知は ALERT_CHANNEL 次第）。
-            record_detection(conn, "suspicious_upload", "high", f"ext={os.path.splitext(name)[1].lower()}")
+            record_detection(conn, "suspicious_upload", "high", f"ext={ext_label(name)}")
 
     # 脆弱点（層1）：受け付けるファイル形式・内容・Content-Type を検証せず、
     # 認証も確かめずにそのまま保存する。

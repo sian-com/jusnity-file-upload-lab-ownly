@@ -23,6 +23,31 @@ if [[ "$ready_ok" -ne 1 ]]; then
   exit 1
 fi
 
+# 接続先の取り違え防止：HTTP の相手が、この Compose プロジェクト（COMPOSE_PROJECT_NAME で上書き可）の
+# gateway であることを、公開ポートと今回だけの目印（gateway のアクセスログ）で確かめる。
+PROJECT="$(docker compose config --format json | python3 -c 'import sys,json; print(json.load(sys.stdin)["name"])')" \
+  || { echo "ERROR: cannot resolve the Compose project for this directory" >&2; exit 1; }
+echo "  compose project: ${PROJECT}"
+gw_bind="$(docker compose port gateway 8080 2>/dev/null)" \
+  || { echo "ERROR: gateway of project '${PROJECT}' is not running (docker compose port failed)" >&2; exit 1; }
+if [[ "$gw_bind" != "127.0.0.1:${PORT}" ]]; then
+  echo "ERROR: project '${PROJECT}' gateway publishes '${gw_bind}', not 127.0.0.1:${PORT} (check LAB_PORT / COMPOSE_PROJECT_NAME)" >&2
+  exit 1
+fi
+probe="lab_probe=$(python3 -c 'import secrets; print(secrets.token_hex(8))')"
+curl -fsS -m 3 -o /dev/null "${BASE_URL}/ready?${probe}" || { echo "ERROR: probe request to ${BASE_URL} failed" >&2; exit 1; }
+seen=0
+for _ in $(seq 1 10); do
+  gw_log="$(docker compose logs --no-color gateway 2>/dev/null || true)"
+  if [[ "$gw_log" == *"$probe"* ]]; then seen=1; break; fi
+  sleep 0.5
+done
+if [[ "$seen" -ne 1 ]]; then
+  echo "ERROR: ${BASE_URL} is not served by project '${PROJECT}' gateway (probe not found in its access log)" >&2
+  exit 1
+fi
+echo "  target confirmed: ${BASE_URL} is served by project '${PROJECT}' gateway"
+
 pre_events="$(docker compose exec -T db psql -U postgres -d lab_campaign -t -A -c "SELECT count(*) FROM security_events;")"
 
 echo "=== [1] Layer 1 (Unrestricted upload: dangerous file type accepted without validation or auth) ==="
@@ -53,7 +78,7 @@ if [[ "$exp" != *"EN-BRAVO-001"* || "$exp" != *"鈴木 一郎"* ]]; then
 fi
 echo "REPRODUCED Layer 3: participant export returned with no authentication / ownership check."
 
-echo "=== [4] Layer 4 (Detection works, but notification is not delivered: alert config defect) ==="
+echo "=== [4] Layer 4 (Detection works, but nothing is queued for notification: alert config defect) ==="
 post_events="$(docker compose exec -T db psql -U postgres -d lab_campaign -t -A -c "SELECT count(*) FROM security_events;")"
 notifs="$(docker compose exec -T db psql -U postgres -d lab_campaign -t -A -c "SELECT count(*) FROM alert_notifications;")"
 if [[ "$post_events" -le "$pre_events" ]]; then
@@ -64,6 +89,6 @@ if [[ "$notifs" -ne 0 ]]; then
   echo "FAIL: expected 0 alert notifications on vulnerable main (got ${notifs})" >&2
   exit 1
 fi
-echo "REPRODUCED Layer 4: monitor recorded ${post_events} detections but delivered ${notifs} notifications (channel unset)."
+echo "REPRODUCED Layer 4: monitor recorded ${post_events} detections but queued ${notifs} notifications (channel unset)."
 
 echo "ALL VULNERABILITY REPRODUCTION CHECKS PASSED"

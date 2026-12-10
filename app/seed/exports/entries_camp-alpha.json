@@ -1,8 +1,8 @@
 {
   "campaign_code": "CAMP-ALPHA",
   "entries": [
-    {"entry_id": "EN-ALPHA-001", "social_handle": "@sample_user_01", "social_id": "X0000000001", "entry_at": "2026-08-05T10:12:00+09:00", "coupon_status": "issued"},
-    {"entry_id": "EN-ALPHA-002", "social_handle": "山田 太郎", "social_id": "X0000000002", "entry_at": "2026-08-06T14:30:00+09:00", "coupon_status": "pending"},
-    {"entry_id": "EN-ALPHA-003", "social_handle": "佐藤 花子", "social_id": "L0000000003", "entry_at": "2026-08-07T09:05:00+09:00", "coupon_status": "won"}
+    {"entry_id": "EN-ALPHA-001", "social_handle": "@demo-user-01", "social_id": "X0000000001", "entry_at": "2000-01-05T10:12:00+09:00", "coupon_status": "issued"},
+    {"entry_id": "EN-ALPHA-002", "social_handle": "山田 太郎", "social_id": "X0000000002", "entry_at": "2000-01-06T14:30:00+09:00", "coupon_status": "pending"},
+    {"entry_id": "EN-ALPHA-003", "social_handle": "佐藤 花子", "social_id": "L0000000003", "entry_at": "2000-01-07T09:05:00+09:00", "coupon_status": "won"}
   ]
 }

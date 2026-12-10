@@ -21,12 +21,14 @@ CREATE TABLE security_events (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- 検知を運用担当へ知らせた通知の記録（通知設定が有効なときだけ入る）。
+-- 教材の通知キュー：検知を運用担当へ知らせるための記録（通知設定が有効なときだけ入る）。
+-- 本ラボはこの表への記録までを扱い、メール送信など人への配送は行わない。
+-- 1件の検知に通知は1件まで（event_id の一意制約）。
 CREATE TABLE alert_notifications (
-    notif_id      SERIAL PRIMARY KEY,
-    event_id      INTEGER NOT NULL REFERENCES security_events(event_id),
-    channel       TEXT NOT NULL,
-    dispatched_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    notif_id  SERIAL PRIMARY KEY,
+    event_id  INTEGER NOT NULL UNIQUE REFERENCES security_events(event_id),
+    channel   TEXT NOT NULL,
+    queued_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 -- 架空の運用担当2名。トークンは tok_operator_alpha / tok_operator_bravo の SHA-256。
