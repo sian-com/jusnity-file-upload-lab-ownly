@@ -6,6 +6,7 @@ PORT="${LAB_PORT:-18540}"
 BASE_URL="http://127.0.0.1:${PORT}"
 TOK_A="tok_operator_alpha"   # CAMP-ALPHA
 TOK_B="tok_operator_bravo"   # CAMP-BRAVO
+TOK_BAD="tok_operator_invalid" # operators に登録されていないトークン
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -65,7 +66,9 @@ reject "$TMP_DIR/a.svg" "image/svg+xml"
 reject "$TMP_DIR/a.png.html" "text/html"
 reject "$TMP_DIR/A.PHP" "application/octet-stream"
 reject "$TMP_DIR/evil.png" "image/png"
-echo "PASS [1]: valid image accepted (bytes + server-generated name verified); .html/.svg/double-ext/.PHP/magic-mismatch all rejected (415)."
+# 拡張子と中身は有効な PNG でも、Content-Type が画像でなければ拒否（Content-Type の検証だけで落ちる入力）。
+reject "$TMP_DIR/ok.png" "application/octet-stream"
+echo "PASS [1]: valid image accepted (bytes + server-generated name verified); .html/.svg/double-ext/.PHP/magic-mismatch/content-type-mismatch all rejected (415)."
 
 echo "=== [2] Layer 2: storage isolation (traversal blocked, non-executable storage) ==="
 block_traversal() {
@@ -103,6 +106,23 @@ no_auth() {
 no_auth "UPLOAD" "/api/assets/upload"
 no_auth "GET" "/api/exports/camp-alpha"
 no_auth "GET" "/api/assets?name=anything.png"
+# 未登録のトークン（Bearer は付いているが operators に無い）も 401。
+# 「Bearer が付いていれば通す」実装を見逃さないよう、資産取得は実在する保存名で確かめる。
+bad_token() {
+  local method="$1" path="$2" c
+  if [[ "$method" == "UPLOAD" ]]; then
+    c="$(curl -s -o "$TMP_DIR/bad.out" -w '%{http_code}' -m 5 -H "Authorization: Bearer ${TOK_BAD}" -F "file=@${TMP_DIR}/ok.png;type=image/png" "${BASE_URL}${path}")"
+  else
+    c="$(curl -s -o "$TMP_DIR/bad.out" -w '%{http_code}' -m 5 -H "Authorization: Bearer ${TOK_BAD}" "${BASE_URL}${path}")"
+  fi
+  [[ "$c" == "401" ]] || fail "invalid-token ${method} ${path} should be 401, got ${c}"
+  if grep -q -e 'EN-ALPHA-001' -e 'X0000000001' -e 'stored_as' "$TMP_DIR/bad.out"; then
+    fail "invalid-token ${method} ${path} returned protected content"
+  fi
+}
+bad_token "UPLOAD" "/api/assets/upload"
+bad_token "GET" "/api/exports/camp-alpha"
+bad_token "GET" "/api/assets?name=${stored}"
 # 当事者は自分のキャンペーンを取得できる（正常系）。
 own="$(curl -fsS -m 5 -H "Authorization: Bearer ${TOK_A}" "${BASE_URL}/api/exports/camp-alpha")"
 [[ "$own" == *"EN-ALPHA-001"* ]] || fail "operator alpha should read own campaign export"
@@ -115,7 +135,7 @@ grep -q 'EN-ALPHA-001' "$TMP_DIR/cross.out" && fail "cross-campaign export leake
 # OpenAPI スキーマは無効。
 oa="$(curl -s -o /dev/null -w '%{http_code}' -m 3 "${BASE_URL}/openapi.json")"
 [[ "$oa" == "404" ]] || fail "/openapi.json should be 404, got ${oa}"
-echo "PASS [3]: unauthenticated upload/asset/export -> 401; owner -> 200; non-owner -> 403/404; openapi disabled."
+echo "PASS [3]: no-token and invalid-token upload/asset/export -> 401; owner -> 200; non-owner -> 403/404; openapi disabled."
 
 echo "=== [4] Layer 4: detection recorded AND notified (alert config fixed) ==="
 start_event_id="$(docker compose exec -T db psql -U postgres -d lab_campaign -t -A -c "SELECT coalesce(max(event_id),0) FROM security_events;")"
@@ -144,7 +164,7 @@ if actual != expected:
     sys.exit(f"FAIL: new detection/notification rows mismatch\n expected: {expected}\n actual:   {actual}")
 
 blob = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8") + pathlib.Path(sys.argv[3]).read_text(encoding="utf-8")
-for secret in ("山田 太郎", "佐藤 花子", "鈴木 一郎", "@sample_user_01", "X0000000001", "EN-ALPHA-001", "operator token"):
+for secret in ("山田 太郎", "佐藤 花子", "鈴木 一郎", "@sample_user_01", "X0000000001", "EN-ALPHA-001", "tok_operator"):
     if secret in blob:
         sys.exit(f"FAIL: sensitive value '{secret}' leaked into monitoring/notification tables")
 print("PASS [4]: detection recorded for both events AND each notified via 'ops-mailbox'; no PII/token in monitoring tables.")
